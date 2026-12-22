@@ -855,7 +855,7 @@ def anonymize_route():
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return _ReqError('Serve {"items": [...]}.').response()
     try:
-        texts = [i["text"] if isinstance(i.get("text"), str) else _batch_file(i) for i in items]
+        texts = [office.join_runs(i["text"]) if isinstance(i.get("text"), str) else _batch_file(i) for i in items]
     except _ReqError as e:
         return e.response()
     excluded = frozenset(_get_prefs()[0])
