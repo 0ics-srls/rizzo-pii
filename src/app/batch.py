@@ -12,7 +12,9 @@ Le regole:
   ripristinato com'era: [CITY_1] e [CITY_1#2];
 - un valore trovato in un elemento viene coperto anche dove il modello non l'ha visto;
 - un testo che contiene gia' qualcosa a forma di segnaposto non puo' confondersi con i nostri:
-  quei numeri si saltano.
+  quei numeri si saltano;
+- la cartella di lavoro e quella dell'utente dicono chi e' il cliente e chi scrive ("Causa Rossi"):
+  si coprono intere, comunque sia scritto il percorso. Il resto del percorso segue le altre regole.
 """
 import re
 from collections import OrderedDict
@@ -25,9 +27,20 @@ TERM_LABEL = "TERM"
 # civico ("12") no: cercarli ovunque coprirebbe mezzo documento.
 SPREAD_LABELS = frozenset({
     "FULLNAME", "ORG", "EMAIL", "TELEPHONENUM", "CF", "PIVA", "IBAN", "ID_DOC", "CREDITCARDNUMBER",
-    "STREET", "DOCID", "CATASTO", "TARGA", "URL", TERM_LABEL,
+    "STREET", "CITY", "DOCID", "CATASTO", "TARGA", "URL", TERM_LABEL,
 })
 MIN_SPREAD_CHARS = 4
+
+DIR_LABEL = "DIR"
+_ABSOLUTE = r"(?:[A-Za-z]:[\\/]|\\\\|/)"
+# "Primary working directory: C:\Clienti\Causa Rossi": il percorso finisce a fine riga, spazi compresi, o a un
+# trattino lungo che apre un commento. Una frase intera non e' un percorso: niente ":" e "`", lunghezza di Windows.
+_DECLARED_DIR = re.compile(
+    r"^[^\n:]{0,60}\b(?:directory|folder|cwd|cartella)\b[^\n:]{0,30}:[ \t]*(" + _ABSOLUTE
+    + r"[^\n\"<>|*?:`]{1,240}?)[ \t.\\/]*(?: — .*)?$", re.IGNORECASE | re.MULTILINE)
+_HOME_ROOT = r"(?:(?:[A-Za-z]:|/mnt/[a-z]|/[a-z])[\\/]+|/)(?:Users|home)[\\/]+"
+_HOME_DIR = re.compile(r"(?<!\w)" + _HOME_ROOT + r"(?!Public\b)[^\\/\s\"'`<>|:*?,;()\[\]{}]+")
+_HOME_OF_DECLARED = re.compile(_HOME_ROOT + r"[^\\/]+")
 
 
 def _norm(value):
@@ -38,6 +51,45 @@ def _pattern(values):
     """Un'espressione sola per tutti i valori, il piu' lungo per primo, a confini di parola."""
     parts = [r"\s+".join(re.escape(w) for w in v.split()) for v in sorted(values, key=len, reverse=True)]
     return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
+
+
+def _dir_parts(path):
+    """Un percorso in pezzi, gli stessi per C:\a, C:/a, /c/a e /mnt/c/a."""
+    drive = re.match(r"([A-Za-z]):|/mnt/([A-Za-z])(?=/)|/([A-Za-z])(?=/)", path)
+    letter = next(g for g in drive.groups() if g).casefold() if drive else ""
+    names = re.split(r"[\\/]+", path[drive.end():] if drive else path)
+    return (letter, *(n.casefold() for n in names if n))
+
+
+def _find_dirs(texts):
+    """Le cartelle dichiarate, la cartella utente che le contiene e ogni altra cartella utente."""
+    found = set()
+    for text in texts:
+        for m in _DECLARED_DIR.finditer(text):
+            home = _HOME_OF_DECLARED.match(m.group(1))
+            found.update(_dir_parts(v) for v in (m.group(1), home and home.group()) if v)
+        found.update(_dir_parts(m.group()) for m in _HOME_DIR.finditer(text))
+    return {d for d in found if len(d) > 1}
+
+
+def _dir_pattern(dirs):
+    parts = []
+    for letter, *names in sorted(dirs, key=lambda d: len("/".join(d)), reverse=True):
+        root = f"(?:{letter}:|/mnt/{letter}|/{letter})" if letter else ""
+        parts.append(root + "".join(r"[\\/]+" + re.escape(n) for n in names))
+    return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
+
+
+def _cover_dirs(text, spans, pattern):
+    """La cartella vince su quello che il modello ha visto dentro il percorso; quello che sporge resta coperto."""
+    dirs = [(*m.span(), DIR_LABEL) for m in pattern.finditer(text)]
+    kept = []
+    for s, e, lab in spans:
+        pieces = [(s, e)]
+        for a, b, _ in dirs:
+            pieces = [p for x, y in pieces for p in ((x, min(y, a)), (max(x, b), y)) if p[0] < p[1]]
+        kept += [(x, y, lab) for x, y in pieces if text[x:y].strip()]
+    return kept + dirs
 
 
 class SpanCache:
@@ -66,7 +118,8 @@ class _Numbering:
         self._reserved, self._counters, self._subjects, self._variants, self.mapping = reserved, {}, {}, {}, {}
 
     def placeholder(self, label, value):
-        subject = (label, _norm(value))
+        # "Rossi S.r.l." e "Rossi S.r.l" sono la stessa azienda
+        subject = (label, _dir_parts(value) if label == DIR_LABEL else _norm(value).rstrip(" .,;:"))
         if subject not in self._subjects:
             n = self._counters.get(label, 0) + 1
             while f"[{label}_{n}]" in self._reserved:
@@ -97,6 +150,11 @@ def anonymize_batch(texts, detect, terms=(), allowed=()):
         found.append([(s, e, lab) for s, e, lab in detect(text)
                       if _norm(text[s:e]) not in keep and not any(s < b and e > a for a, b in inside)])
 
+    dirs = _find_dirs(texts)
+    if dirs:
+        dir_pattern = _dir_pattern(dirs)
+        found = [_cover_dirs(text, spans, dir_pattern) for text, spans in zip(texts, found)]
+
     wanted = {_norm(t): (TERM_LABEL, t.strip()) for t in terms if t.strip()}
     for text, spans in zip(texts, found):
         for s, e, lab in spans:
@@ -115,7 +173,7 @@ def anonymize_batch(texts, detect, terms=(), allowed=()):
         parts, pos = [], 0
         for s, e, lab in sorted(spans):
             value = text[s:e]
-            known = wanted.get(_norm(value))
+            known = None if lab == DIR_LABEL else wanted.get(_norm(value))
             parts += [text[pos:s], numbering.placeholder(known[0] if known else lab, value)]
             pos = e
         out.append("".join(parts) + text[pos:])

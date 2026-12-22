@@ -53,6 +53,60 @@ class Batch(unittest.TestCase):
         self.assertEqual(out[1], "[FULLNAME_2]")
         self.assertNotIn("[FULLNAME_1]", mapping)
 
+    def test_la_cartella_di_lavoro_e_quella_dell_utente_si_coprono(self):
+        out, _ = self.check([
+            " - Primary working directory: C:\\Users\\anna\\Clienti\\Causa Rossi\n - Is a git repository: true",
+            r"Read file C:\Users\anna\Clienti\Causa Rossi\atti\contratto.txt",
+            r"Scratchpad directory: C:\Users\anna\AppData\Local\Temp",
+        ])
+        self.assertEqual(out[0], " - Primary working directory: [DIR_1]\n - Is a git repository: true")
+        self.assertEqual(out[1], r"Read file [DIR_1]\atti\contratto.txt")
+        self.assertNotIn("anna", " ".join(out))
+
+    def test_la_stessa_cartella_scritta_in_altri_modi(self):
+        modi = [r"C:\Clienti\Causa Rossi", "C:/Clienti/Causa Rossi", "/c/Clienti/Causa Rossi", "/mnt/c/clienti/causa rossi",
+                r"C:\\Clienti\\Causa Rossi", "file:///C:/Clienti/Causa Rossi"]
+        out, mapping = self.check(["Working directory: " + modi[0], *(f'cat "{m}/a.txt"' for m in modi[1:])])
+        self.assertNotIn("rossi", " ".join(out).lower())
+        self.assertEqual({k.split("#")[0].strip("[]") for k in mapping}, {"DIR_1"})
+
+    def test_un_commento_dopo_il_percorso_non_ne_fa_parte(self):
+        out, _ = self.check(["Scratchpad directory: C:\\Users\\anna\\tmp\\pad — always use it for files; not `/tmp`: never.",
+                             "Work folder: C:\\Users\\anna is where files go: read `a` first"])
+        self.assertEqual(out[0], "Scratchpad directory: [DIR_1] — always use it for files; not `/tmp`: never.")
+        self.assertIn("is where files go: read `a` first", out[1])
+
+    def test_la_punteggiatura_in_fondo_non_fa_un_altro_soggetto(self):
+        trova = lambda t: [(m.start(), m.end(), "ORG") for m in re.finditer(r"Alfa S\.r\.l\.?", t)]
+        testi = ["Alfa S.r.l., Milano", "Per Alfa S.r.l"]
+        out, mapping = anonymize_batch(testi, trova)
+        self.assertEqual(out, ["[ORG_1], Milano", "Per [ORG_1#2]"])
+        self.assertEqual([restore(t, mapping) for t in out], testi)
+
+    def test_una_citta_trovata_si_copre_anche_nell_xml(self):
+        out, _ = self.check(["nato a Verona", "<t>verona</t>"])
+        self.assertNotIn("verona", out[1])
+
+    def test_un_nome_utente_con_lo_spazio(self):
+        out, _ = self.check(["Working directory: C:\\Users\\Mario Rossi\\Documents\\x", r"C:\Users\Mario Rossi\AppData\a.log"])
+        self.assertNotIn("Rossi", " ".join(out))
+
+    def test_mac_linux_e_cartelle_di_rete(self):
+        out, _ = self.check(["cartella: \\\\server\\Studio\\Causa Rossi", r"\\server\Studio\Causa Rossi\a.docx", "/Users/anna/b", "cd /home/luca && ls"])
+        testo = " ".join(out)
+        for parola in ("Causa", "anna", "luca"):
+            self.assertNotIn(parola, testo)
+        self.assertIn("&& ls", testo)
+
+    def test_un_dato_a_cavallo_della_cartella_resta_coperto(self):
+        testi = ["Working directory: C:\\Clienti\\Mario", "C:\\Clienti\\Mario Rossi"]
+        out, _ = self.check(testi)
+        self.assertNotIn("Rossi", out[1])
+
+    def test_indirizzi_web_e_percorsi_di_sistema_restano(self):
+        testi = ["https://example.com/home/page e C:\\Windows\\System32, /usr/bin/env, C:\\Users\\Public\\x", "Nota: directory vuota"]
+        self.assertEqual(self.check(testi)[0], testi)
+
     def test_la_cache_non_ricalcola_e_non_tiene_il_testo(self):
         calls, cache = [], SpanCache(max_entries=1)
         compute = lambda t: calls.append(t) or [(0, 1, "AGE")]  # noqa: E731
