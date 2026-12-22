@@ -38,6 +38,23 @@ class Batch(unittest.TestCase):
         out, _ = self.check(["Mario Rossi", "file MARIO ROSSI.docx"])
         self.assertNotIn("ROSSI", out[1])
 
+    def test_un_valore_visto_solo_in_parte_si_copre_intero(self):
+        """22/12: nella tabella il modello vedeva solo il cognome e il nome usciva in chiaro."""
+        def trova(t):
+            v = "Fulgenzio Zambelli" if "teste" in t else "Zambelli"
+            return [(m.start(), m.end(), "FULLNAME") for m in re.finditer(v, t)]
+        testi = ["Il teste Fulgenzio Zambelli", "| Fulgenzio Zambelli | Lecco |"]
+        out, mapping = anonymize_batch(testi, trova)
+        self.assertEqual(out[1], "| [FULLNAME_1] | Lecco |")
+        self.assertEqual([restore(t, mapping) for t in out], testi)
+
+    def test_un_valore_noto_a_cavallo_di_un_altro_si_copre_tutto(self):
+        def trova(t):
+            v = "Verdi" if t == "Verdi Luca" else "Luca Neri" if "Neri" in t else "Verdi Luca"
+            return [(m.start(), m.end(), "FULLNAME") for m in re.finditer(v, t)]
+        out, _ = anonymize_batch(["sig. Verdi Luca", "Verdi Luca Neri"], trova)
+        self.assertNotRegex(out[1], "Verdi|Luca|Neri")
+
     def test_un_valore_breve_non_si_cerca_altrove(self):
         out, _ = anonymize_batch(["ha 12 anni", "x"], lambda t: [(3, 5, "AGE")] if "anni" in t else [])
         self.assertEqual(out[1], "x")

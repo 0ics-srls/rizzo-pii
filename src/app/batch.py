@@ -134,8 +134,14 @@ class _Numbering:
         return variants[value]
 
 
-def _free(spans, start, end):
-    return all(end <= s or start >= e for s, e, _ in spans)
+def _cover(spans, start, end, label):
+    """Copre un valore noto. Quello che il modello ne ha visto solo in parte ("Zambelli" di "Fulgenzio Zambelli") cede
+    al valore intero; con una posizione che sporge fuori si copre solo cio' che resta scoperto."""
+    spans[:] = [(s, e, lab) for s, e, lab in spans if lab == DIR_LABEL or not (start <= s and e <= end)]
+    pieces = [(start, end)]
+    for s, e, _ in spans:
+        pieces = [p for x, y in pieces for p in ((x, min(y, s)), (max(x, e), y)) if p[0] < p[1]]
+    spans.extend((x, y, label) for x, y in pieces)
 
 
 def anonymize_batch(texts, detect, terms=(), allowed=()):
@@ -164,8 +170,7 @@ def anonymize_batch(texts, detect, terms=(), allowed=()):
         pattern = _pattern([v for _, v in wanted.values()])
         for text, spans in zip(texts, found):
             for m in pattern.finditer(text):
-                if _free(spans, *m.span()):
-                    spans.append((*m.span(), wanted[_norm(m.group())][0]))
+                _cover(spans, *m.span(), wanted[_norm(m.group())][0])
 
     reserved = {m.group() for text in texts for m in PLACEHOLDER_RE.finditer(text)}
     numbering, out = _Numbering(reserved), []
