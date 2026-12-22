@@ -52,6 +52,7 @@ Preferenze di anonimizzazione (precedenza): campo nella richiesta > CLI --exclud
   --no-mapping > env PII_EXCLUDE_TAGS/PII_MAPPING > prefs.json > default
 """
 
+import base64
 import bisect
 import json
 import os
@@ -66,6 +67,8 @@ from pathlib import Path
 import fitz  # PyMuPDF
 from flask import Flask, Response, jsonify, request, send_from_directory
 
+import batch
+import office
 import ocr
 import pdf_export
 import pdf_text
@@ -786,6 +789,83 @@ def analyze_route():
     if keep_map:
         out["source_text"] = text
     return jsonify(out)
+
+
+# --------------------------------------------------------------------------- #
+# Piu' testi e file con una numerazione sola: per chi sta fra un client e un LLM
+# --------------------------------------------------------------------------- #
+_SPANS = batch.SpanCache()
+
+
+def _lines(path):
+    if not path:
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+
+
+def _batch_spans(text, excluded):
+    ents, _ = detect_model(text)
+    complete_time(ents, text)
+    kept = _merge([e for e in ents + detect_regex(text) if e["label"] not in excluded], text)
+    return [(e["start"], e["end"], e["label"]) for e in kept]
+
+
+def _unread_pages(pdf):
+    """Pagine senza testo ma con immagini: una scansione, che senza OCR sembrerebbe vuota."""
+    with fitz.open(stream=pdf, filetype="pdf") as doc:
+        return [i + 1 for i, page in enumerate(doc) if not page.get_text().strip() and page.get_images()]
+
+
+def _batch_file(item):
+    name = str(item.get("name") or "")
+    try:
+        data = base64.b64decode(item.get("data") or "", validate=True)
+    except ValueError:
+        raise _ReqError("File non leggibile: contenuto non in base64.")
+    if office.is_office(name):
+        try:
+            text = office.to_text(name, data)
+        except Exception:
+            raise _ReqError(f"Impossibile leggere il file {os.path.splitext(name)[1]}.", 422, "unreadable")
+    elif _is_pdf(name, data):
+        _check_pdf(data)
+        unread = _unread_pages(data)
+        text = _text_from_bytes(name, data).strip()
+        if unread:
+            if not text or os.environ.get("PII_SCANS", "refuse") != "skip":
+                raise _ReqError("Il PDF ha pagine scansionate senza testo: " + ", ".join(map(str, unread)) + ".",
+                                422, "scanned_pdf")
+            text = f"[Pagine non lette, sono immagini: {', '.join(map(str, unread))}]\n\n{text}"
+    elif os.path.splitext(name.lower())[1] in TEXT_EXTS | {".csv"}:
+        text = _text_from_bytes("a.txt", data)
+    else:
+        raise _ReqError("Tipo di file non ammesso: non si sa anonimizzare.", 422, "unsupported_file")
+    if not text.strip():
+        raise _ReqError("Nel documento non c'e' testo leggibile.", 422, "no_text")
+    return text
+
+
+@app.route("/anonymize", methods=["POST"])
+def anonymize_route():
+    """{"items": [{"text": ...} | {"name": "x.pdf", "data": <base64>}, ...]} ->
+    {"texts": [...], "mapping": {segnaposto: valore}}: stesso ordine, una numerazione per tutti."""
+    payload = request.get_json(silent=True)
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return _ReqError('Serve {"items": [...]}.').response()
+    try:
+        texts = [i["text"] if isinstance(i.get("text"), str) else _batch_file(i) for i in items]
+    except _ReqError as e:
+        return e.response()
+    excluded = frozenset(_get_prefs()[0])
+    out, mapping = batch.anonymize_batch(
+        texts,
+        lambda text: _SPANS.get_or(text, lambda t: _batch_spans(t, excluded)),
+        terms=_lines(os.environ.get("PII_TERMS_FILE")),
+        allowed=os.environ.get("PII_ALLOWED", "").split(","),
+    )
+    return jsonify({"texts": out, "mapping": mapping})
 
 
 # --------------------------------------------------------------------------- #

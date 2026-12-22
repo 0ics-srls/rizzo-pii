@@ -36,7 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --upgrade pip \
  && pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.13.0" \
  && pip install "transformers==5.14.1" tokenizers safetensors flask pymupdf gunicorn huggingface_hub \
-      onnxruntime opencv-python-headless pyclipper pyyaml
+      onnxruntime opencv-python-headless pyclipper pyyaml \
+      "markitdown[docx,xlsx,pptx]==0.1.10"
 
 # --- modello -----------------------------------------------------------------
 # app.py con APP_MODEL_VERSION="1.5.0" cerca models/rizzo-pii-0.3B-v1.5.0/ a partire
